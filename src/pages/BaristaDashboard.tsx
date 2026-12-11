@@ -1,353 +1,216 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Coffee, Lock, LogOut, RefreshCw } from "lucide-react";
-import { supabase } from "../lib/supabase";
-import { config } from "../lib/config";
-import { rupiah, shortTime } from "../lib/format";
-import type { Order, OrderItem, OrderStatus, PaymentStatus } from "../types";
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { LogOut, Package, QrCode, RefreshCw } from 'lucide-react';
+import { AppError } from '../core/errors/AppError';
+import { AppRouter } from '../core/router/AppRouter';
+import { Order } from '../models/Order';
+import { authService } from '../services/AuthService';
+import { orderRepository } from '../services/OrderRepository';
+import { OrderStatus } from '../types';
+import { useToast } from '../hooks/useToast';
+import { ToastBanner } from '../components/ui/ToastBanner';
+import { PinGate } from '../components/ui/PinGate';
+import { MobileHeader } from '../components/layout/MobileHeader';
+import { OrderTicketCard } from '../components/barista/OrderTicketCard';
 
-type OrderWithItems = Order & {
-  order_items?: OrderItem[];
-};
-
-const ORDER_STATUSES: OrderStatus[] = [
-  "new",
-  "processing",
-  "ready",
-  "done",
-  "cancelled",
-];
-
-const PAYMENT_STATUSES: PaymentStatus[] = [
-  "unpaid",
-  "waiting_verification",
-  "paid",
-  "rejected",
-];
-
-const orderLabel: Record<OrderStatus, string> = {
-  new: "Baru",
-  processing: "Diproses",
-  ready: "Siap",
-  done: "Selesai",
-  cancelled: "Batal",
-};
-
-const paymentLabel: Record<PaymentStatus, string> = {
-  unpaid: "Belum bayar",
-  waiting_verification: "Perlu verifikasi",
-  paid: "Lunas",
-  rejected: "Ditolak",
-};
-
-function normalizePaymentStatus(status?: PaymentStatus | null): PaymentStatus {
-  return status || "unpaid";
-}
+type StatusFilter = 'active' | OrderStatus;
 
 export function BaristaDashboard() {
-  const [pin, setPin] = useState(
-    () => localStorage.getItem("barista_pin_ok") === "yes",
-  );
-  const [pinInput, setPinInput] = useState("");
-  const [orders, setOrders] = useState<OrderWithItems[]>([]);
+  const [authenticated, setAuthenticated] = useState(() => authService.isAuthenticated());
+  const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(false);
+  const [activeTab, setActiveTab] = useState<StatusFilter>('active');
 
-  const orderCounts = useMemo(() => {
-    return ORDER_STATUSES.reduce<Record<OrderStatus, number>>(
-      (result, status) => {
-        result[status] = orders.filter(
-          (order) => order.status === status,
-        ).length;
-        return result;
-      },
-      {} as Record<OrderStatus, number>,
-    );
-  }, [orders]);
-
-  const paymentCounts = useMemo(() => {
-    return PAYMENT_STATUSES.reduce<Record<PaymentStatus, number>>(
-      (result, status) => {
-        result[status] = orders.filter(
-          (order) => normalizePaymentStatus(order.payment_status) === status,
-        ).length;
-        return result;
-      },
-      {} as Record<PaymentStatus, number>,
-    );
-  }, [orders]);
-
-  const login = useCallback(() => {
-    if (pinInput !== config.adminPin) {
-      alert("PIN salah");
-      return;
-    }
-
-    localStorage.setItem("barista_pin_ok", "yes");
-    setPin(true);
-    setPinInput("");
-  }, [pinInput]);
-
-  const logout = useCallback(() => {
-    localStorage.removeItem("barista_pin_ok");
-    setPin(false);
-    setOrders([]);
-  }, []);
+  const { toast, showToast, dismissToast } = useToast();
 
   const loadOrders = useCallback(async () => {
     setLoading(true);
-
-    const { data, error } = await supabase
-      .from("orders")
-      .select("*, order_items(*)")
-      .order("created_at", { ascending: false })
-      .limit(100);
-
-    setLoading(false);
-
-    if (error) {
-      alert(error.message);
-      return;
+    try {
+      const list = await orderRepository.getRecentOrders(100);
+      setOrders(list);
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
+    } finally {
+      setLoading(false);
     }
-
-    setOrders(data || []);
-  }, []);
-
-  const updateOrderStatus = useCallback(
-    async (id: string, status: OrderStatus, currentStatus: OrderStatus) => {
-      if (status === currentStatus) return;
-
-      const { error } = await supabase
-        .from("orders")
-        .update({ status })
-        .eq("id", id);
-
-      if (error) {
-        alert(error.message);
-        return;
-      }
-
-      setOrders((currentOrders) =>
-        currentOrders.map((order) =>
-          order.id === id ? { ...order, status } : order,
-        ),
-      );
-    },
-    [],
-  );
+  }, [showToast]);
 
   useEffect(() => {
-    if (!pin) return;
-
+    if (!authenticated) return;
     loadOrders();
+    return orderRepository.subscribeToAllOrders(loadOrders);
+  }, [authenticated, loadOrders]);
 
-    const channel = supabase
-      .channel("orders-realtime")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "orders" },
-        loadOrders,
-      )
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "order_items" },
-        loadOrders,
-      )
-      .subscribe();
+  async function handleStatusChange(orderId: string, nextStatus: OrderStatus) {
+    try {
+      await orderRepository.updateOrderStatus(orderId, nextStatus);
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.id === orderId
+            ? new Order({
+                id: o.id,
+                order_number: o.orderNumber,
+                customer_name: o.customerName,
+                area_name: o.areaName,
+                note: o.note,
+                total_amount: o.totalAmount,
+                status: nextStatus,
+                distance_meter: o.distanceMeter,
+                payment_method: o.paymentMethod,
+                payment_status: o.paymentStatus,
+                payment_reference: o.paymentReference,
+                payment_provider: 'midtrans',
+                payment_provider_order_id: null,
+                payment_provider_transaction_id: null,
+                payment_qr_image_url: o.paymentQrImageUrl,
+                payment_qr_string: o.paymentQrString,
+                payment_response: null,
+                paid_at: null,
+                created_at: o.createdAt,
+                order_items: o.items,
+              })
+            : o,
+        ),
+      );
+      showToast(`Status diubah ke ${Order.STATUS_LABELS[nextStatus]}`, 'success');
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
+    }
+  }
 
-    return () => {
-      supabase.removeChannel(channel);
+  const counts = useMemo(() => {
+    const active = orders.filter((o) => ['new', 'processing', 'ready'].includes(o.status)).length;
+    return {
+      active,
+      new: orders.filter((o) => o.status === 'new').length,
+      processing: orders.filter((o) => o.status === 'processing').length,
+      ready: orders.filter((o) => o.status === 'ready').length,
+      done: orders.filter((o) => o.status === 'done').length,
+      cancelled: orders.filter((o) => o.status === 'cancelled').length,
     };
-  }, [pin, loadOrders]);
+  }, [orders]);
 
-  if (!pin) {
+  const filteredOrders = useMemo(() => {
+    if (activeTab === 'active') {
+      return orders.filter((o) => ['new', 'processing', 'ready'].includes(o.status));
+    }
+    return orders.filter((o) => o.status === activeTab);
+  }, [orders, activeTab]);
+
+  if (!authenticated) {
     return (
-      <div className="safe max-w-md">
-        <div className="card p-7 mt-20">
-          <h1 className="text-2xl font-black flex gap-2">
-            <Lock /> Login Barista
-          </h1>
-
-          <p className="my-3">Masukkan PIN dashboard.</p>
-
-          <input
-            className="input"
-            type="password"
-            placeholder="PIN"
-            value={pinInput}
-            onChange={(event) => setPinInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") login();
-            }}
-          />
-
-          <button className="btn btn-primary w-full mt-4" onClick={login}>
-            Masuk
-          </button>
-
-          <p className="text-xs mt-3">
-            Default PIN: 123456, bisa diganti di .env
-          </p>
-        </div>
-      </div>
+      <PinGate
+        title="Dashboard Barista"
+        subtitle="Masukkan PIN untuk memantau antrean pesanan realtime."
+        onAuthenticated={() => setAuthenticated(true)}
+      />
     );
   }
 
+  const tabs: Array<{ key: StatusFilter; label: string; count: number }> = [
+    { key: 'active', label: 'Antrean Aktif', count: counts.active },
+    { key: 'new', label: 'Baru', count: counts.new },
+    { key: 'processing', label: 'Diracik', count: counts.processing },
+    { key: 'ready', label: 'Siap', count: counts.ready },
+    { key: 'done', label: 'Selesai', count: counts.done },
+  ];
+
   return (
-    <div className="safe">
-      <header className="flex justify-between items-center mb-5 gap-4">
-        <div>
-          <h1 className="text-3xl font-black flex gap-2">
-            <Coffee /> Dashboard Barista
-          </h1>
-          <p>Pesanan masuk realtime dari QR ordering.</p>
+    <div className="min-h-screen pb-10">
+      <ToastBanner toast={toast} onDismiss={dismissToast} />
+
+      <MobileHeader
+        title="Barista Queue"
+        subtitle="Realtime Order Monitor"
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => AppRouter.navigate('/products')}
+              className="p-2 rounded-xl bg-coffee-100 text-coffee-900 tap-scale"
+              title="Kelola Produk"
+            >
+              <Package size={18} />
+            </button>
+            <button
+              type="button"
+              onClick={() => AppRouter.navigate('/qr')}
+              className="p-2 rounded-xl bg-coffee-100 text-coffee-900 tap-scale"
+              title="QR Meja"
+            >
+              <QrCode size={18} />
+            </button>
+            <button
+              type="button"
+              onClick={loadOrders}
+              disabled={loading}
+              className="p-2 rounded-xl bg-coffee-800 text-white tap-scale"
+              title="Refresh"
+            >
+              <RefreshCw size={18} className={loading ? 'animate-spin' : ''} />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                authService.logout();
+                setAuthenticated(false);
+              }}
+              className="p-2 rounded-xl bg-rose-50 text-rose-700 tap-scale"
+              title="Keluar"
+            >
+              <LogOut size={18} />
+            </button>
+          </div>
+        }
+      />
+
+      <main className="max-w-3xl mx-auto px-4 pt-4 space-y-4">
+        {/* Horizontal Scrollable Mobile Filter Chips */}
+        <div className="flex gap-2 overflow-x-auto no-scrollbar pb-1">
+          {tabs.map((tab) => {
+            const active = activeTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setActiveTab(tab.key)}
+                className={`shrink-0 px-3.5 py-2 rounded-xl text-xs font-extrabold flex items-center gap-2 transition-colors ${
+                  active
+                    ? 'bg-coffee-900 text-white shadow-sm'
+                    : 'bg-white border border-coffee-200 text-coffee-700'
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[11px] ${
+                    active ? 'bg-white/20 text-white' : 'bg-coffee-100 text-coffee-900'
+                  }`}
+                >
+                  {tab.count}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
-        <div className="flex flex-wrap gap-2">
-          <a href="/products" className="btn btn-soft">
-            Produk
-          </a>
-
-          <a href="/qr" className="btn btn-soft">
-            QR Code
-          </a>
-
-          <button
-            onClick={loadOrders}
-            disabled={loading}
-            className="btn btn-primary flex gap-2 disabled:opacity-40"
-          >
-            <RefreshCw size={18} />
-            {loading ? "Loading..." : "Refresh"}
-          </button>
-
-          <button onClick={logout} className="btn btn-soft flex gap-2">
-            <LogOut size={18} />
-            Keluar
-          </button>
-        </div>
-      </header>
-
-      <section className="grid md:grid-cols-5 gap-3 mb-3">
-        {ORDER_STATUSES.map((status) => (
-          <div className="card p-4" key={status}>
-            <p className="text-sm">{orderLabel[status]}</p>
-            <b className="text-2xl">{orderCounts[status]}</b>
+        {/* Orders List */}
+        {filteredOrders.length === 0 ? (
+          <div className="bg-white border border-coffee-200 rounded-3xl p-10 text-center">
+            <p className="text-sm font-bold text-coffee-700">
+              Tidak ada pesanan pada kategori ini.
+            </p>
           </div>
-        ))}
-      </section>
-
-      <section className="grid md:grid-cols-4 gap-3 mb-5">
-        {PAYMENT_STATUSES.map((status) => (
-          <div className="card p-4" key={status}>
-            <p className="text-sm">{paymentLabel[status]}</p>
-            <b className="text-2xl">{paymentCounts[status]}</b>
+        ) : (
+          <div className="grid sm:grid-cols-2 gap-3.5">
+            {filteredOrders.map((order) => (
+              <OrderTicketCard
+                key={order.id}
+                order={order}
+                onChangeStatus={handleStatusChange}
+              />
+            ))}
           </div>
-        ))}
-      </section>
-
-      {loading && <p className="mb-3">Loading...</p>}
-
-      <section className="grid lg:grid-cols-2 gap-4">
-        {orders.map((order) => {
-          const paymentStatus = normalizePaymentStatus(order.payment_status);
-
-          return (
-            <div className="card p-5" key={order.id}>
-              <div className="flex justify-between gap-3">
-                <div>
-                  <h2 className="text-xl font-black">#{order.order_number}</h2>
-                  <p>
-                    {shortTime(order.created_at)} •{" "}
-                    {order.distance_meter ?? "-"} meter
-                  </p>
-                </div>
-
-                <div className="text-right space-y-2">
-                  <span className={`pill badge-${order.status}`}>
-                    {orderLabel[order.status]}
-                  </span>
-                  <br />
-                  <span className={`pill payment-${paymentStatus}`}>
-                    {paymentLabel[paymentStatus]}
-                  </span>
-                </div>
-              </div>
-
-              <div className="mt-3 grid grid-cols-2 gap-2 text-sm">
-                <p>
-                  <b>Nama:</b> {order.customer_name}
-                </p>
-                <p>
-                  <b>Area:</b> {order.area_name}
-                </p>
-                <p>
-                  <b>Bayar:</b> {(order.payment_method || "qris").toUpperCase()}
-                </p>
-                <p>
-                  <b>Ref:</b> {order.payment_reference || "-"}
-                </p>
-              </div>
-
-              {order.note && (
-                <p className="mt-2 text-sm">
-                  <b>Catatan:</b> {order.note}
-                </p>
-              )}
-
-              <div className="mt-4 border-t pt-3 space-y-2">
-                {order.order_items?.map((item) => (
-                  <div key={item.id} className="flex justify-between">
-                    <span>
-                      {item.qty}x {item.product_name}
-                    </span>
-                    <b>{rupiah(item.subtotal)}</b>
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-3 flex justify-between text-lg font-black">
-                <span>Total</span>
-                <span>{rupiah(order.total_amount)}</span>
-              </div>
-
-              <div className="mt-4">
-                <p className="text-sm font-bold mb-2">Pembayaran</p>
-                <div className="flex flex-wrap gap-2 items-center">
-                  <span className="text-sm">
-                    Status otomatis dari Midtrans webhook.
-                  </span>
-
-                  <a
-                    className="btn btn-soft text-sm"
-                    href={`/payment/${order.id}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    Lihat QR
-                  </a>
-                </div>
-              </div>
-
-              <div className="mt-4">
-                <p className="text-sm font-bold mb-2">Status order</p>
-                <div className="flex flex-wrap gap-2">
-                  {ORDER_STATUSES.map((status) => (
-                    <button
-                      key={status}
-                      className="btn btn-soft text-sm disabled:opacity-40"
-                      disabled={status === order.status}
-                      onClick={() =>
-                        updateOrderStatus(order.id, status, order.status)
-                      }
-                    >
-                      {orderLabel[status]}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          );
-        })}
-      </section>
+        )}
+      </main>
     </div>
   );
 }

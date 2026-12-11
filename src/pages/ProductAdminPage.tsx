@@ -1,521 +1,424 @@
-import { FormEvent, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   Coffee,
   Edit3,
   ImagePlus,
-  Lock,
-  PackagePlus,
   Plus,
-  RefreshCw,
   Save,
+  Search,
   Trash2,
   X,
-} from "lucide-react";
-import { supabase } from "../lib/supabase";
-import { config } from "../lib/config";
-import { rupiah } from "../lib/format";
-import type { Product } from "../types";
+} from 'lucide-react';
+import { AppError } from '../core/errors/AppError';
+import { AppRouter } from '../core/router/AppRouter';
+import { Product } from '../models/Product';
+import { authService } from '../services/AuthService';
+import { productRepository } from '../services/ProductRepository';
+import { useToast } from '../hooks/useToast';
+import { ToastBanner } from '../components/ui/ToastBanner';
+import { PinGate } from '../components/ui/PinGate';
+import { MobileHeader } from '../components/layout/MobileHeader';
 
-type ProductForm = {
+interface ProductFormState {
   name: string;
   description: string;
   price: string;
-  image_url: string;
-  is_active: boolean;
-  sort_order: string;
-};
-
-const emptyForm: ProductForm = {
-  name: "",
-  description: "",
-  price: "",
-  image_url: "",
-  is_active: true,
-  sort_order: "0",
-};
-
-const PRODUCT_IMAGE_BUCKET = "product-images";
-
-function toForm(product: Product): ProductForm {
-  return {
-    name: product.name,
-    description: product.description || "",
-    price: String(product.price || 0),
-    image_url: product.image_url || "",
-    is_active: product.is_active,
-    sort_order: String(product.sort_order || 0),
-  };
+  imageUrl: string;
+  isActive: boolean;
+  sortOrder: string;
 }
 
-function makeSafeFileName(fileName: string) {
-  return fileName
-    .toLowerCase()
-    .replace(/\s+/g, "-")
-    .replace(/[^a-z0-9.-]/g, "");
-}
+const initialForm: ProductFormState = {
+  name: '',
+  description: '',
+  price: '',
+  imageUrl: '',
+  isActive: true,
+  sortOrder: '0',
+};
 
 export function ProductAdminPage() {
-  const [pin, setPin] = useState(
-    localStorage.getItem("barista_pin_ok") === "yes",
-  );
-  const [pinInput, setPinInput] = useState("");
-
+  const [authenticated, setAuthenticated] = useState(() => authService.isAuthenticated());
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [showForm, setShowForm] = useState(false);
 
-  const [editing, setEditing] = useState<Product | null>(null);
-  const [form, setForm] = useState<ProductForm>(emptyForm);
-
-  const [keyword, setKeyword] = useState("");
+  const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [form, setForm] = useState<ProductFormState>(initialForm);
   const [imageFile, setImageFile] = useState<File | null>(null);
-  const [imagePreview, setImagePreview] = useState<string>("");
+  const [imagePreview, setImagePreview] = useState('');
+  const [keyword, setKeyword] = useState('');
 
-  const filteredProducts = useMemo(() => {
-    const q = keyword.trim().toLowerCase();
-    if (!q) return products;
+  const { toast, showToast, dismissToast } = useToast();
 
-    return products.filter((product) =>
-      `${product.name} ${product.description || ""}`.toLowerCase().includes(q),
-    );
-  }, [products, keyword]);
-
-  function login() {
-    if (pinInput === config.adminPin) {
-      localStorage.setItem("barista_pin_ok", "yes");
-      setPin(true);
-      return;
-    }
-
-    alert("PIN salah");
-  }
-
-  async function loadProducts() {
+  const loadProducts = useCallback(async () => {
     setLoading(true);
-
-    const { data, error } = await supabase
-      .from("products")
-      .select("*")
-      .order("sort_order", { ascending: true })
-      .order("created_at", { ascending: false });
-
-    setLoading(false);
-
-    if (error) {
-      alert("Gagal memuat produk: " + error.message);
-      return;
+    try {
+      const list = await productRepository.getAllProducts();
+      setProducts(list);
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
+    } finally {
+      setLoading(false);
     }
+  }, [showToast]);
 
-    setProducts(data || []);
-  }
+  useEffect(() => {
+    if (authenticated) loadProducts();
+  }, [authenticated, loadProducts]);
 
-  function resetForm() {
-    setEditing(null);
-    setForm(emptyForm);
+  const filteredProducts = useMemo(
+    () => products.filter((p) => p.matchesQuery(keyword)),
+    [products, keyword],
+  );
+
+  function openCreateForm() {
+    setEditingProduct(null);
+    setForm(initialForm);
     setImageFile(null);
-    setImagePreview("");
+    setImagePreview('');
+    setShowForm(true);
   }
 
-  function editProduct(product: Product) {
-    setEditing(product);
-    setForm(toForm(product));
+  function openEditForm(product: Product) {
+    setEditingProduct(product);
+    setForm({
+      name: product.name,
+      description: product.description,
+      price: String(product.price),
+      imageUrl: product.imageUrl || '',
+      isActive: product.isActive,
+      sortOrder: String(product.sortOrder),
+    });
     setImageFile(null);
-    setImagePreview(product.image_url || "");
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    setImagePreview(product.imageUrl || '');
+    setShowForm(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   }
 
-  function handleImageChange(file?: File) {
+  function closeForm() {
+    setShowForm(false);
+    setEditingProduct(null);
+    setForm(initialForm);
+    setImageFile(null);
+    setImagePreview('');
+  }
+
+  function handleFileChange(file?: File) {
     if (!file) return;
-
-    if (!file.type.startsWith("image/")) {
-      alert("File harus berupa gambar.");
-      return;
-    }
-
-    const maxSize = 2 * 1024 * 1024;
-
-    if (file.size > maxSize) {
-      alert("Ukuran gambar maksimal 2MB.");
-      return;
-    }
-
     setImageFile(file);
     setImagePreview(URL.createObjectURL(file));
   }
 
-  async function uploadProductImage(file: File) {
-    const safeName = makeSafeFileName(file.name);
-    const filePath = `products/${Date.now()}-${safeName}`;
-
-    const { error: uploadError } = await supabase.storage
-      .from(PRODUCT_IMAGE_BUCKET)
-      .upload(filePath, file, {
-        cacheControl: "3600",
-        upsert: false,
-      });
-
-    if (uploadError) {
-      throw new Error(uploadError.message);
-    }
-
-    const { data } = supabase.storage
-      .from(PRODUCT_IMAGE_BUCKET)
-      .getPublicUrl(filePath);
-
-    return data.publicUrl;
-  }
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-
-    const name = form.name.trim();
-    const price = Number(form.price || 0);
-    const sortOrder = Number(form.sort_order || 0);
-
-    if (!name) return alert("Nama produk wajib diisi.");
-    if (!Number.isFinite(price) || price < 0)
-      return alert("Harga produk tidak valid.");
-
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
     setSaving(true);
-
     try {
-      let imageUrl = form.image_url.trim() || null;
-
-      if (imageFile) {
-        imageUrl = await uploadProductImage(imageFile);
-      }
-
-      const payload = {
-        name,
-        description: form.description.trim() || null,
-        price,
-        image_url: imageUrl,
-        is_active: form.is_active,
-        sort_order: Number.isFinite(sortOrder) ? sortOrder : 0,
-      };
-
-      const result = editing
-        ? await supabase.from("products").update(payload).eq("id", editing.id)
-        : await supabase.from("products").insert(payload);
-
-      if (result.error) {
-        alert("Gagal menyimpan produk: " + result.error.message);
-        return;
-      }
-
-      resetForm();
+      await productRepository.saveProduct(
+        {
+          name: form.name,
+          description: form.description,
+          price: Number(form.price || 0),
+          imageUrl: form.imageUrl || null,
+          isActive: form.isActive,
+          sortOrder: Number(form.sortOrder || 0),
+          imageFile,
+        },
+        editingProduct?.id,
+      );
+      showToast(editingProduct ? 'Menu diperbarui!' : 'Menu baru ditambahkan!', 'success');
+      closeForm();
       await loadProducts();
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Gagal upload gambar.";
-      alert(message);
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
     } finally {
       setSaving(false);
     }
   }
 
-  async function removeProduct(product: Product) {
-    if (
-      !confirm(
-        `Hapus produk ${product.name}? Produk yang sudah ada di riwayat order tetap tersimpan sebagai nama item.`,
-      )
-    ) {
-      return;
+  async function handleToggleActive(product: Product) {
+    try {
+      await productRepository.toggleProductActive(product.id, !product.isActive);
+      await loadProducts();
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
     }
-
-    const { error } = await supabase
-      .from("products")
-      .delete()
-      .eq("id", product.id);
-
-    if (error) {
-      alert("Gagal hapus produk: " + error.message);
-      return;
-    }
-
-    loadProducts();
   }
 
-  async function toggleActive(product: Product) {
-    const { error } = await supabase
-      .from("products")
-      .update({ is_active: !product.is_active })
-      .eq("id", product.id);
-
-    if (error) {
-      alert(error.message);
-      return;
+  async function handleDelete(product: Product) {
+    if (!window.confirm(`Hapus menu "${product.name}"?`)) return;
+    try {
+      await productRepository.deleteProduct(product.id);
+      showToast('Menu dihapus.', 'info');
+      await loadProducts();
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
     }
-
-    loadProducts();
   }
 
-  useEffect(() => {
-    if (pin) loadProducts();
-  }, [pin]);
-
-  if (!pin) {
+  if (!authenticated) {
     return (
-      <div className="safe max-w-md">
-        <div className="card p-7 mt-20">
-          <h1 className="text-2xl font-black flex gap-2">
-            <Lock /> Login Admin Produk
-          </h1>
-
-          <p className="my-3">Masukkan PIN dashboard.</p>
-
-          <input
-            className="input"
-            type="password"
-            placeholder="PIN"
-            value={pinInput}
-            onChange={(event) => setPinInput(event.target.value)}
-            onKeyDown={(event) => event.key === "Enter" && login()}
-          />
-
-          <button className="btn btn-primary w-full mt-4" onClick={login}>
-            Masuk
-          </button>
-
-          <p className="text-xs mt-3">
-            Default PIN: 123456, bisa diganti di .env
-          </p>
-        </div>
-      </div>
+      <PinGate
+        title="Kelola Menu Produk"
+        subtitle="Masukkan PIN admin untuk menambah atau mengubah menu."
+        onAuthenticated={() => setAuthenticated(true)}
+      />
     );
   }
 
   return (
-    <div className="safe">
-      <header className="flex justify-between items-center mb-5 gap-3 flex-wrap">
-        <div>
-          <h1 className="text-3xl font-black flex gap-2">
-            <Coffee /> Produk
-          </h1>
-          <p>Tambah, edit, nonaktifkan, dan hapus menu coffee shop.</p>
-        </div>
+    <div className="min-h-screen pb-12">
+      <ToastBanner toast={toast} onDismiss={dismissToast} />
 
-        <div className="flex gap-2">
-          <a href="/barista" className="btn btn-soft">
-            Dashboard
-          </a>
-
-          <a href="/" className="btn btn-soft">
-            Order Page
-          </a>
-
-          <button onClick={loadProducts} className="btn btn-primary flex gap-2">
-            <RefreshCw size={18} /> Refresh
-          </button>
-        </div>
-      </header>
-
-      <section className="card p-5 mb-5">
-        <h2 className="font-black text-xl flex gap-2 mb-4">
-          {editing ? <Edit3 /> : <PackagePlus />}
-          {editing ? "Edit Produk" : "Tambah Produk"}
-        </h2>
-
-        <form onSubmit={submit} className="grid md:grid-cols-2 gap-4">
-          <input
-            className="input"
-            placeholder="Nama produk"
-            value={form.name}
-            onChange={(event) => setForm({ ...form, name: event.target.value })}
-          />
-
-          <input
-            className="input"
-            placeholder="Harga, contoh: 25000"
-            type="number"
-            min="0"
-            value={form.price}
-            onChange={(event) =>
-              setForm({ ...form, price: event.target.value })
-            }
-          />
-
-          <input
-            className="input"
-            placeholder="URL gambar produk opsional"
-            value={form.image_url}
-            onChange={(event) => {
-              setForm({ ...form, image_url: event.target.value });
-              setImagePreview(event.target.value);
-            }}
-          />
-
-          <input
-            className="input"
-            placeholder="Urutan tampil"
-            type="number"
-            value={form.sort_order}
-            onChange={(event) =>
-              setForm({ ...form, sort_order: event.target.value })
-            }
-          />
-
-          <div className="md:col-span-2">
-            <label className="font-bold text-sm flex gap-2 mb-2">
-              <ImagePlus size={18} />
-              Upload gambar produk
-            </label>
-
-            <input
-              className="input"
-              type="file"
-              accept="image/*"
-              onChange={(event) => handleImageChange(event.target.files?.[0])}
-            />
-
-            {imagePreview && (
-              <div className="mt-3 h-44 rounded-2xl bg-coffee-100 overflow-hidden flex items-center justify-center">
-                <img
-                  src={imagePreview}
-                  alt="Preview produk"
-                  className="w-full h-full object-cover"
-                />
-              </div>
-            )}
-          </div>
-
-          <textarea
-            className="input md:col-span-2"
-            placeholder="Deskripsi produk"
-            value={form.description}
-            onChange={(event) =>
-              setForm({ ...form, description: event.target.value })
-            }
-          />
-
-          <label className="flex items-center gap-2 font-bold">
-            <input
-              type="checkbox"
-              checked={form.is_active}
-              onChange={(event) =>
-                setForm({ ...form, is_active: event.target.checked })
-              }
-            />
-            Produk aktif dan tampil di halaman order
-          </label>
-
-          <div className="flex gap-2 md:justify-end">
+      <MobileHeader
+        title="Manajemen Menu"
+        subtitle={`${products.length} total produk`}
+        rightSlot={
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              className="btn btn-soft flex gap-2"
-              onClick={resetForm}
+              onClick={() => AppRouter.navigate('/barista')}
+              className="text-xs font-bold bg-coffee-100 text-coffee-900 px-3 py-2 rounded-xl inline-flex items-center gap-1 tap-scale"
             >
-              <X size={18} /> Batal
+              <ArrowLeft size={14} /> Antrean
             </button>
-
-            <button
-              disabled={saving}
-              className="btn btn-primary flex gap-2 disabled:opacity-50"
-            >
-              <Save size={18} />
-              {saving
-                ? "Menyimpan..."
-                : editing
-                  ? "Update Produk"
-                  : "Simpan Produk"}
-            </button>
+            {!showForm && (
+              <button
+                type="button"
+                onClick={openCreateForm}
+                className="text-xs font-bold bg-coffee-800 text-white px-3 py-2 rounded-xl inline-flex items-center gap-1 tap-scale"
+              >
+                <Plus size={15} /> Baru
+              </button>
+            )}
           </div>
-        </form>
-      </section>
+        }
+      />
 
-      <section className="card p-5 mb-5">
-        <div className="flex justify-between items-center gap-3 flex-wrap mb-4">
-          <div>
-            <h2 className="font-black text-xl">Daftar Produk</h2>
-            <p className="text-sm">
-              Total {products.length} produk • Aktif{" "}
-              {products.filter((product) => product.is_active).length}
-            </p>
-          </div>
+      <main className="max-w-3xl mx-auto px-4 pt-4 space-y-4">
+        {/* Form Card */}
+        {showForm && (
+          <section className="bg-white border border-coffee-200 rounded-3xl p-5 shadow-soft animate-fade-in">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="text-base font-extrabold">
+                {editingProduct ? 'Edit Menu' : 'Tambah Menu Baru'}
+              </h2>
+              <button
+                type="button"
+                onClick={closeForm}
+                className="p-1.5 rounded-xl bg-coffee-100 text-coffee-800"
+              >
+                <X size={18} />
+              </button>
+            </div>
 
+            <form onSubmit={handleSubmit} className="space-y-3.5">
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-coffee-800 mb-1">
+                    Nama Menu *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Kopi Susu Aren"
+                    value={form.name}
+                    onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    className="w-full border border-coffee-200 rounded-xl px-3.5 py-2.5 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-coffee-800 mb-1">
+                    Harga (IDR) *
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    required
+                    placeholder="22000"
+                    value={form.price}
+                    onChange={(e) => setForm({ ...form, price: e.target.value })}
+                    className="w-full border border-coffee-200 rounded-xl px-3.5 py-2.5 text-sm"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-coffee-800 mb-1">
+                  Deskripsi Singkat
+                </label>
+                <textarea
+                  rows={2}
+                  placeholder="Komposisi atau rasa minuman..."
+                  value={form.description}
+                  onChange={(e) => setForm({ ...form, description: e.target.value })}
+                  className="w-full border border-coffee-200 rounded-xl px-3.5 py-2.5 text-sm"
+                />
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-coffee-800 mb-1">
+                    Urutan Tampil
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    value={form.sortOrder}
+                    onChange={(e) => setForm({ ...form, sortOrder: e.target.value })}
+                    className="w-full border border-coffee-200 rounded-xl px-3.5 py-2.5 text-sm"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-coffee-800 mb-1">
+                    Foto Menu (Maks 2MB)
+                  </label>
+                  <label className="w-full border border-dashed border-coffee-300 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-coffee-700 flex items-center gap-2 cursor-pointer hover:bg-coffee-50">
+                    <ImagePlus size={16} />
+                    <span>{imageFile ? imageFile.name : 'Pilih dari galeri/kamera'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => handleFileChange(e.target.files?.[0])}
+                    />
+                  </label>
+                </div>
+              </div>
+
+              {imagePreview && (
+                <div className="h-36 rounded-2xl overflow-hidden bg-coffee-100 border border-coffee-200">
+                  <img
+                    src={imagePreview}
+                    alt="Preview"
+                    className="w-full h-full object-cover"
+                  />
+                </div>
+              )}
+
+              <label className="flex items-center gap-2.5 text-xs font-bold text-coffee-900 pt-1">
+                <input
+                  type="checkbox"
+                  checked={form.isActive}
+                  onChange={(e) => setForm({ ...form, isActive: e.target.checked })}
+                  className="w-4 h-4 rounded accent-coffee-800"
+                />
+                Tampilkan menu ini ke pelanggan
+              </label>
+
+              <div className="flex gap-2.5 pt-2">
+                <button
+                  type="button"
+                  onClick={closeForm}
+                  className="flex-1 bg-coffee-100 text-coffee-900 text-xs font-bold py-3 rounded-xl"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="flex-1 bg-coffee-800 text-white text-xs font-bold py-3 rounded-xl inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                >
+                  <Save size={15} />
+                  {saving ? 'Menyimpan...' : 'Simpan Menu'}
+                </button>
+              </div>
+            </form>
+          </section>
+        )}
+
+        {/* Search */}
+        <div className="relative">
+          <Search
+            size={18}
+            className="absolute left-3.5 top-1/2 -translate-y-1/2 text-coffee-400"
+          />
           <input
-            className="input max-w-sm"
-            placeholder="Cari produk..."
+            type="search"
+            placeholder="Cari menu..."
             value={keyword}
-            onChange={(event) => setKeyword(event.target.value)}
+            onChange={(e) => setKeyword(e.target.value)}
+            className="w-full bg-white border border-coffee-200 rounded-2xl pl-10 pr-4 py-3 text-sm"
           />
         </div>
 
-        {loading && <p>Loading produk...</p>}
-
-        {!loading && filteredProducts.length === 0 && (
-          <div className="rounded-2xl border p-5 text-center">
-            <p>Belum ada produk.</p>
-            <button
-              onClick={() => setForm(emptyForm)}
-              className="btn btn-primary mt-3 inline-flex gap-2"
-            >
-              <Plus size={18} /> Tambah Produk
-            </button>
-          </div>
-        )}
-
-        <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredProducts.map((product) => (
-            <div className="rounded-2xl border p-4" key={product.id}>
-              <div className="h-36 rounded-2xl bg-coffee-100 mb-3 flex items-center justify-center overflow-hidden">
-                {product.image_url ? (
-                  <img
-                    src={product.image_url}
-                    alt={product.name}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <Coffee size={42} />
-                )}
-              </div>
-
-              <div className="flex justify-between gap-2">
-                <div>
-                  <h3 className="font-black text-lg">{product.name}</h3>
-                  <p className="text-sm min-h-10">
-                    {product.description || "-"}
-                  </p>
+        {/* Product List */}
+        {loading ? (
+          <p className="text-sm text-center py-6 text-coffee-600">Memuat daftar produk...</p>
+        ) : (
+          <div className="grid sm:grid-cols-2 gap-3.5">
+            {filteredProducts.map((product) => (
+              <div
+                key={product.id}
+                className="bg-white border border-coffee-200 rounded-2xl p-3.5 shadow-soft flex gap-3"
+              >
+                <div className="w-20 h-20 rounded-xl bg-coffee-100 overflow-hidden flex items-center justify-center shrink-0">
+                  {product.imageUrl ? (
+                    <img
+                      src={product.imageUrl}
+                      alt={product.name}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Coffee size={26} className="text-coffee-400" />
+                  )}
                 </div>
 
-                <span
-                  className={`pill ${product.is_active ? "payment-paid" : "payment-unpaid"}`}
-                >
-                  {product.is_active ? "Aktif" : "Nonaktif"}
-                </span>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <h3 className="font-extrabold text-sm text-coffee-950 truncate">
+                      {product.name}
+                    </h3>
+                    <span
+                      className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full shrink-0 ${
+                        product.isActive
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-stone-200 text-stone-700'
+                      }`}
+                    >
+                      {product.isActive ? 'Aktif' : 'Nonaktif'}
+                    </span>
+                  </div>
+
+                  <p className="text-xs font-bold text-coffee-700 mt-0.5">
+                    {product.formattedPrice}
+                  </p>
+
+                  <div className="mt-2.5 flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => openEditForm(product)}
+                      className="bg-coffee-100 text-coffee-900 text-[11px] font-bold px-2.5 py-1.5 rounded-lg inline-flex items-center gap-1"
+                    >
+                      <Edit3 size={12} /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleActive(product)}
+                      className="bg-coffee-50 border border-coffee-200 text-coffee-800 text-[11px] font-bold px-2.5 py-1.5 rounded-lg"
+                    >
+                      {product.isActive ? 'Matikan' : 'Aktifkan'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete(product)}
+                      className="bg-rose-50 text-rose-700 text-[11px] font-bold p-1.5 rounded-lg ml-auto"
+                      aria-label="Hapus"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
               </div>
-
-              <div className="mt-3 flex justify-between font-black">
-                <span>{rupiah(product.price)}</span>
-                <span>#{product.sort_order}</span>
-              </div>
-
-              <div className="mt-4 flex flex-wrap gap-2">
-                <button
-                  className="btn btn-soft text-sm flex gap-1"
-                  onClick={() => editProduct(product)}
-                >
-                  <Edit3 size={15} /> Edit
-                </button>
-
-                <button
-                  className="btn btn-soft text-sm"
-                  onClick={() => toggleActive(product)}
-                >
-                  {product.is_active ? "Nonaktifkan" : "Aktifkan"}
-                </button>
-
-                <button
-                  className="btn btn-soft text-sm flex gap-1"
-                  onClick={() => removeProduct(product)}
-                >
-                  <Trash2 size={15} /> Hapus
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
+            ))}
+          </div>
+        )}
+      </main>
     </div>
   );
 }

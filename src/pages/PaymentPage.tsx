@@ -1,157 +1,243 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Coffee, Copy, QrCode, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { ArrowLeft, CheckCircle2, Copy, QrCode, RefreshCw } from 'lucide-react';
 import { QRCodeCanvas } from 'qrcode.react';
-import { supabase } from '../lib/supabase';
-import { createMidtransQris } from '../lib/payment';
-import { rupiah, shortTime } from '../lib/format';
-import type { Order, OrderItem, PaymentStatus } from '../types';
+import { AppError } from '../core/errors/AppError';
+import { AppRouter } from '../core/router/AppRouter';
+import { Order } from '../models/Order';
+import { orderRepository } from '../services/OrderRepository';
+import { paymentService } from '../services/PaymentService';
+import { Formatter } from '../utils/Formatter';
+import { useToast } from '../hooks/useToast';
+import { ToastBanner } from '../components/ui/ToastBanner';
+import { MobileHeader } from '../components/layout/MobileHeader';
 
-type OrderWithItems = Order & { order_items?: OrderItem[] };
+interface PaymentPageProps {
+  orderId: string;
+}
 
-const paymentLabel: Record<PaymentStatus, string> = {
-  unpaid: 'Menunggu pembayaran',
-  waiting_verification: 'Menunggu verifikasi',
-  paid: 'Lunas',
-  rejected: 'Pembayaran gagal/expired',
-};
-
-export function PaymentPage() {
-  const id = window.location.pathname.split('/payment/')[1];
-  const [order, setOrder] = useState<OrderWithItems | null>(null);
-  const [loading, setLoading] = useState(false);
+export function PaymentPage({ orderId }: PaymentPageProps) {
+  const [order, setOrder] = useState<Order | null>(null);
+  const [loading, setLoading] = useState(true);
   const [creatingQris, setCreatingQris] = useState(false);
   const [qrisError, setQrisError] = useState<string | null>(null);
 
-  async function load() {
-    if (!id) return;
+  const { toast, showToast, dismissToast } = useToast();
 
-    setLoading(true);
-    const { data, error } = await supabase
-      .from('orders')
-      .select('*, order_items(*)')
-      .eq('id', id)
-      .single();
-
-    setLoading(false);
-
-    if (error) {
-      alert(`Gagal memuat pembayaran: ${error.message}`);
-      return;
-    }
-
-    setOrder(data);
-  }
-
-  async function ensureQris(orderId: string) {
-    setCreatingQris(true);
-    setQrisError(null);
-
+  const loadOrder = useCallback(async () => {
+    if (!orderId) return;
     try {
-      await createMidtransQris(orderId);
-      await load();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Gagal membuat QRIS Midtrans.';
-      setQrisError(message);
+      const fetched = await orderRepository.getOrderById(orderId);
+      setOrder(fetched);
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
     } finally {
-      setCreatingQris(false);
+      setLoading(false);
     }
-  }
+  }, [orderId, showToast]);
+
+  const generateQris = useCallback(
+    async (targetOrderId: string) => {
+      setCreatingQris(true);
+      setQrisError(null);
+      try {
+        await paymentService.createDynamicQris(targetOrderId);
+        await loadOrder();
+      } catch (err) {
+        setQrisError(AppError.fromUnknown(err).userMessage);
+      } finally {
+        setCreatingQris(false);
+      }
+    },
+    [loadOrder],
+  );
 
   useEffect(() => {
-    load();
-
-    if (!id) return;
-
-    const channel = supabase
-      .channel(`payment-status-${id}`)
-      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'orders', filter: `id=eq.${id}` }, load)
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [id]);
+    loadOrder();
+    if (!orderId) return;
+    return orderRepository.subscribeToOrder(orderId, loadOrder);
+  }, [orderId, loadOrder]);
 
   useEffect(() => {
     if (!order) return;
-    if (order.payment_status === 'paid') return;
-    if (order.payment_qr_image_url || order.payment_qr_string) return;
-    if (creatingQris) return;
+    if (order.isPaid || order.hasQrPayload || creatingQris) return;
+    generateQris(order.id);
+  }, [order, creatingQris, generateQris]);
 
-    ensureQris(order.id);
-  }, [order?.id, order?.payment_qr_image_url, order?.payment_qr_string, order?.payment_status]);
-
-  async function copyRef() {
-    if (!order?.payment_reference) return;
-    await navigator.clipboard.writeText(order.payment_reference);
-    alert('Kode referensi disalin.');
+  async function handleCopyRef() {
+    if (!order?.paymentReference) return;
+    await navigator.clipboard.writeText(order.paymentReference);
+    showToast('Kode referensi disalin!', 'success');
   }
 
-  if (loading && !order) return <div className="safe"><p>Loading pembayaran...</p></div>;
+  return (
+    <div className="min-h-screen pb-10">
+      <ToastBanner toast={toast} onDismiss={dismissToast} />
 
-  if (!order) {
-    return <div className="safe max-w-xl"><div className="card p-7 mt-10"><h1 className="text-2xl font-black">Order tidak ditemukan</h1><a className="btn btn-primary inline-block mt-4" href="/">Kembali order</a></div></div>;
-  }
+      <MobileHeader
+        title="Pembayaran QRIS"
+        subtitle={order ? `Order #${order.orderNumber}` : 'Memuat tagihan...'}
+        rightSlot={
+          <button
+            type="button"
+            onClick={() => AppRouter.navigate('/')}
+            className="text-xs font-bold bg-coffee-100 text-coffee-900 px-3 py-2 rounded-xl inline-flex items-center gap-1 tap-scale"
+          >
+            <ArrowLeft size={14} /> Menu
+          </button>
+        }
+      />
 
-  return <div className="safe max-w-3xl">
-    <div className="card p-6 mt-6">
-      <div className="flex items-start justify-between gap-3 flex-wrap">
-        <div>
-          <h1 className="text-3xl font-black flex gap-2"><Coffee /> Pembayaran QRIS Midtrans</h1>
-          <p>Order <b>#{order.order_number}</b> • {shortTime(order.created_at)}</p>
-        </div>
-        <span className={`pill payment-${order.payment_status}`}>{paymentLabel[order.payment_status]}</span>
-      </div>
-
-      <div className="grid md:grid-cols-2 gap-5 mt-6">
-        <section className="text-center border rounded-2xl p-5 bg-[#fffaf3]">
-          <h2 className="font-black text-xl flex justify-center gap-2"><QrCode /> Scan QRIS</h2>
-          <p className="text-sm my-2">Nominal otomatis sesuai total pesanan.</p>
-
-          {creatingQris && <div className="rounded-2xl border bg-white p-8"><p className="font-bold">Membuat QRIS Midtrans...</p></div>}
-
-          {!creatingQris && qrisError && <div className="rounded-2xl border border-red-200 bg-red-50 p-4 text-left">
-            <b>QRIS gagal dibuat</b>
-            <p className="text-sm mt-1">{qrisError}</p>
-            <button className="btn btn-primary mt-3" onClick={() => ensureQris(order.id)}>Coba lagi</button>
-          </div>}
-
-          {!creatingQris && !qrisError && order.payment_qr_image_url && <img src={order.payment_qr_image_url} alt="QRIS Midtrans" className="mx-auto max-w-[280px] rounded-2xl border bg-white p-3" />}
-
-          {!creatingQris && !qrisError && !order.payment_qr_image_url && order.payment_qr_string && <div className="inline-block bg-white p-4 rounded-2xl border"><QRCodeCanvas value={order.payment_qr_string} size={260} /></div>}
-
-          {!creatingQris && !qrisError && !order.payment_qr_image_url && !order.payment_qr_string && <div className="rounded-2xl border bg-white p-8"><p className="font-bold">QRIS belum tersedia.</p><button className="btn btn-primary mt-3" onClick={() => ensureQris(order.id)}>Generate QRIS</button></div>}
-
-          <p className="text-sm mt-3">Setelah pembayaran berhasil, status akan otomatis berubah menjadi lunas dari notifikasi Midtrans.</p>
-        </section>
-
-        <section className="space-y-4">
-          <div className="rounded-2xl border p-4">
-            <p className="text-sm">Total bayar</p>
-            <b className="text-3xl">{rupiah(order.total_amount)}</b>
+      <main className="max-w-lg mx-auto px-4 pt-4 space-y-4">
+        {loading && !order ? (
+          <div className="bg-white rounded-3xl p-8 text-center border border-coffee-200 shadow-soft">
+            <p className="text-sm font-semibold text-coffee-700">Memuat detail pembayaran...</p>
           </div>
+        ) : !order ? (
+          <div className="bg-white rounded-3xl p-8 text-center border border-coffee-200 shadow-soft space-y-4">
+            <h2 className="text-lg font-extrabold">Pesanan Tidak Ditemukan</h2>
+            <button
+              type="button"
+              onClick={() => AppRouter.navigate('/')}
+              className="bg-coffee-800 text-white text-sm font-bold px-5 py-3 rounded-2xl"
+            >
+              Kembali ke Menu
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Total & Status Card */}
+            <section className="bg-white border border-coffee-200 rounded-3xl p-5 shadow-soft">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <p className="text-xs text-coffee-600">Total Tagihan</p>
+                  <p className="text-2xl sm:text-3xl font-black text-coffee-950 mt-0.5">
+                    {order.formattedTotal}
+                  </p>
+                </div>
+                <span
+                  className={`text-xs font-extrabold px-3 py-1.5 rounded-full ${
+                    order.isPaid
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {order.paymentStatusLabel}
+                </span>
+              </div>
 
-          <div className="rounded-2xl border p-4">
-            <p className="text-sm">Referensi pembayaran</p>
-            <div className="flex items-center justify-between gap-2">
-              <b className="break-all">{order.payment_reference || order.order_number}</b>
-              <button className="btn btn-soft p-2" onClick={copyRef}><Copy size={16} /></button>
+              <div className="mt-4 pt-3 border-t border-coffee-100 flex items-center justify-between text-xs">
+                <span className="text-coffee-600">
+                  Ref: <b className="text-coffee-900">{order.paymentReference || order.orderNumber}</b>
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopyRef}
+                  className="inline-flex items-center gap-1 font-bold text-coffee-700 hover:text-coffee-950"
+                >
+                  <Copy size={14} /> Salin
+                </button>
+              </div>
+            </section>
+
+            {/* QRIS Box */}
+            <section className="bg-white border border-coffee-200 rounded-3xl p-5 shadow-soft text-center">
+              <h2 className="text-base font-extrabold flex items-center justify-center gap-2">
+                <QrCode size={18} /> Scan QRIS untuk Membayar
+              </h2>
+              <p className="text-xs text-coffee-600 mt-1">
+                Mendukung GoPay, OVO, DANA, ShopeePay, & Mobile Banking
+              </p>
+
+              <div className="my-5 flex justify-center">
+                {order.isPaid ? (
+                  <div className="w-full bg-emerald-50 border border-emerald-200 rounded-2xl p-6 text-emerald-900 space-y-2">
+                    <CheckCircle2 size={44} className="mx-auto text-emerald-600" />
+                    <p className="font-extrabold text-base">Pembayaran Berhasil!</p>
+                    <p className="text-xs">
+                      Pesanan Anda sedang diteruskan ke barista ({order.areaName}).
+                    </p>
+                  </div>
+                ) : creatingQris ? (
+                  <div className="w-64 h-64 rounded-2xl bg-coffee-50 border border-coffee-200 flex items-center justify-center">
+                    <p className="text-xs font-bold text-coffee-700 animate-pulse">
+                      Menyiapkan kode QRIS...
+                    </p>
+                  </div>
+                ) : qrisError ? (
+                  <div className="w-full bg-rose-50 border border-rose-200 rounded-2xl p-4 text-left space-y-2">
+                    <p className="text-xs font-bold text-rose-800">Gagal memuat QRIS</p>
+                    <p className="text-xs text-rose-700">{qrisError}</p>
+                    <button
+                      type="button"
+                      onClick={() => generateQris(order.id)}
+                      className="bg-rose-700 text-white text-xs font-bold px-4 py-2 rounded-xl"
+                    >
+                      Coba Lagi
+                    </button>
+                  </div>
+                ) : order.paymentQrImageUrl ? (
+                  <img
+                    src={order.paymentQrImageUrl}
+                    alt="QRIS Midtrans"
+                    className="w-64 h-64 object-contain rounded-2xl border border-coffee-200 p-2 bg-white"
+                  />
+                ) : order.paymentQrString ? (
+                  <div className="p-3 bg-white rounded-2xl border border-coffee-200 inline-block">
+                    <QRCodeCanvas value={order.paymentQrString} size={230} />
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => generateQris(order.id)}
+                    className="bg-coffee-800 text-white text-xs font-bold px-4 py-3 rounded-xl"
+                  >
+                    Tampilkan QRIS
+                  </button>
+                )}
+              </div>
+
+              {!order.isPaid && (
+                <p className="text-[11px] text-coffee-600 leading-relaxed">
+                  Status pembayaran terverifikasi otomatis setelah transaksi berhasil.
+                </p>
+              )}
+            </section>
+
+            {/* Ringkasan Item */}
+            <section className="bg-white border border-coffee-200 rounded-3xl p-5 shadow-soft space-y-2.5">
+              <h3 className="text-sm font-extrabold text-coffee-950">
+                Rincian Pesanan ({order.customerName} • {order.areaName})
+              </h3>
+              {order.items.map((item) => (
+                <div key={item.id} className="flex justify-between text-xs sm:text-sm">
+                  <span className="text-coffee-700">
+                    {item.qty}× {item.product_name}
+                  </span>
+                  <b className="text-coffee-950">{Formatter.rupiah(item.subtotal)}</b>
+                </div>
+              ))}
+            </section>
+
+            {/* Bottom Actions */}
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                onClick={loadOrder}
+                className="bg-white border border-coffee-200 text-coffee-900 text-xs font-bold py-3.5 rounded-2xl flex items-center justify-center gap-1.5 tap-scale"
+              >
+                <RefreshCw size={15} /> Cek Status
+              </button>
+              <button
+                type="button"
+                onClick={() => AppRouter.navigate('/')}
+                className="bg-coffee-800 text-white text-xs font-bold py-3.5 rounded-2xl flex items-center justify-center tap-scale"
+              >
+                Pesan Lagi
+              </button>
             </div>
-          </div>
-
-          <div className="rounded-2xl border p-4 space-y-2">
-            <b>Ringkasan pesanan</b>
-            {order.order_items?.map((item) => <div key={item.id} className="flex justify-between text-sm"><span>{item.qty}x {item.product_name}</span><b>{rupiah(item.subtotal)}</b></div>)}
-          </div>
-
-          {order.payment_status === 'paid'
-            ? <div className="btn btn-primary w-full text-center flex items-center justify-center gap-2"><CheckCircle2 /> Pembayaran sudah lunas</div>
-            : <div className="rounded-2xl border p-4 text-sm bg-[#fffaf3]">Tidak perlu klik konfirmasi manual. Sistem akan update otomatis setelah Midtrans mengirim webhook.</div>}
-
-          <button onClick={load} className="btn btn-soft w-full flex justify-center gap-2"><RefreshCw size={18} /> Refresh status</button>
-          <a className="btn btn-soft w-full block text-center" href="/">Order lagi</a>
-        </section>
-      </div>
+          </>
+        )}
+      </main>
     </div>
-  </div>;
+  );
 }

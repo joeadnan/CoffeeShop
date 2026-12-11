@@ -1,364 +1,218 @@
-import { useEffect, useMemo, useState } from "react";
-import { Coffee, MapPin, Minus, Plus, ShoppingBag } from "lucide-react";
-import { supabase } from "../lib/supabase";
-import { config } from "../lib/config";
-import { distanceMeter, getCurrentPosition } from "../lib/location";
-import { rupiah } from "../lib/format";
-import type { CartItem, Product } from "../types";
-
-const fallbackProducts: Product[] = [
-  {
-    id: "demo-1",
-    name: "Americano",
-    description: "Espresso dan air panas",
-    price: 18000,
-    image_url: null,
-    is_active: true,
-    sort_order: 1,
-  },
-  {
-    id: "demo-2",
-    name: "Cafe Latte",
-    description: "Espresso, susu steamed, foam tipis",
-    price: 25000,
-    image_url: null,
-    is_active: true,
-    sort_order: 2,
-  },
-  {
-    id: "demo-3",
-    name: "Cappuccino",
-    description: "Espresso, milk foam tebal",
-    price: 24000,
-    image_url: null,
-    is_active: true,
-    sort_order: 3,
-  },
-  {
-    id: "demo-4",
-    name: "Kopi Susu Gula Aren",
-    description: "Signature coffee milk",
-    price: 22000,
-    image_url: null,
-    is_active: true,
-    sort_order: 4,
-  },
-];
-
-type LocationStatus = "idle" | "checking" | "allowed" | "denied";
+import { useEffect, useMemo, useState } from 'react';
+import { Search, Store } from 'lucide-react';
+import { appConfig } from '../core/config/AppConfig';
+import { AppError } from '../core/errors/AppError';
+import { AppRouter } from '../core/router/AppRouter';
+import { Cart } from '../models/Cart';
+import { Product } from '../models/Product';
+import { locationService } from '../services/LocationService';
+import { orderRepository } from '../services/OrderRepository';
+import { productRepository } from '../services/ProductRepository';
+import { LocationValidationResult } from '../types';
+import { useToast } from '../hooks/useToast';
+import { ToastBanner } from '../components/ui/ToastBanner';
+import { MobileHeader } from '../components/layout/MobileHeader';
+import { LocationBanner } from '../components/order/LocationBanner';
+import { ProductCard } from '../components/order/ProductCard';
+import { CartDrawer } from '../components/order/CartDrawer';
 
 export function OrderPage() {
   const [products, setProducts] = useState<Product[]>([]);
-  const [cart, setCart] = useState<CartItem[]>([]);
-  const [customerName, setCustomerName] = useState("");
-  const [areaName, setAreaName] = useState("");
-  const [note, setNote] = useState("");
-  const [distance, setDistance] = useState<number | null>(null);
-  const [locationStatus, setLocationStatus] = useState<LocationStatus>("idle");
-  const [locMsg, setLocMsg] = useState("Tekan cek lokasi untuk mulai order.");
-  const [loading, setLoading] = useState(false);
+  const [loadingMenu, setLoadingMenu] = useState(true);
+  const [searchQuery, setSearchQuery] = useState('');
 
-  const allowed = locationStatus === "allowed";
-  // bypas lokasi
-  const canOrder = config.developmentMode || allowed;
-  const total = useMemo(
-    () => cart.reduce((sum, item) => sum + item.price * item.qty, 0),
-    [cart],
+  const [cart, setCart] = useState<Cart>(() => new Cart());
+  const [customerName, setCustomerName] = useState('');
+  const [areaName, setAreaName] = useState('');
+  const [note, setNote] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  const [location, setLocation] = useState<LocationValidationResult>({
+    status: 'idle',
+    distanceMeter: null,
+    message: 'Tekan Cek GPS untuk memastikan Anda berada di area coffee shop.',
+  });
+
+  const { toast, showToast, dismissToast } = useToast();
+
+  const canOrder = appConfig.bypassLocationInDev || location.status === 'allowed';
+
+  const filteredProducts = useMemo(
+    () => products.filter((p) => p.matchesQuery(searchQuery)),
+    [products, searchQuery],
   );
 
-  async function loadProducts() {
-    const { data, error } = await supabase
-      .from("products")
-      .select("*")
-      .eq("is_active", true)
-      .order("sort_order", { ascending: true });
-
-    setProducts(!error && data?.length ? data : fallbackProducts);
-  }
-
   useEffect(() => {
-    loadProducts();
+    let active = true;
+    productRepository.getActiveProducts().then((items) => {
+      if (active) {
+        setProducts(items);
+        setLoadingMenu(false);
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
-  async function checkLocation() {
-    setLocationStatus("checking");
-    setLocMsg("Meminta izin lokasi GPS...");
+  async function handleCheckLocation() {
+    setLocation((prev) => ({
+      ...prev,
+      status: 'checking',
+      message: 'Mendeteksi koordinat GPS perangkat...',
+    }));
 
     try {
-      const storeLat = Number(config.storeLat);
-      const storeLng = Number(config.storeLng);
-
-      if (Number.isNaN(storeLat) || Number.isNaN(storeLng)) {
-        throw new Error("Koordinat coffee shop belum valid di file config.");
-      }
-
-      const pos = await getCurrentPosition();
-      const currentDistance = distanceMeter(
-        pos.coords.latitude,
-        pos.coords.longitude,
-        storeLat,
-        storeLng,
+      const result = await locationService.validateCustomerRadius();
+      setLocation(result);
+      showToast(
+        result.status === 'allowed' ? 'Lokasi valid!' : 'Anda berada di luar radius outlet.',
+        result.status === 'allowed' ? 'success' : 'error',
       );
-
-      setDistance(currentDistance);
-
-      if (currentDistance <= config.accessRadiusMeter) {
-        setLocationStatus("allowed");
-        setLocMsg(
-          `Lokasi valid. Jarak sekitar ${currentDistance} meter dari coffee shop.`,
-        );
-      } else {
-        setLocationStatus("denied");
-        setLocMsg(
-          `Di luar area. Jarak sekitar ${currentDistance} meter, maksimal ${config.accessRadiusMeter} meter.`,
-        );
-      }
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Gagal membaca lokasi.";
-      setDistance(null);
-      setLocationStatus("denied");
-      setLocMsg(
-        `${message} Pastikan izin lokasi aktif dan akses via HTTPS / localhost.`,
-      );
+    } catch (err) {
+      const appErr = AppError.fromUnknown(err);
+      setLocation({
+        status: 'denied',
+        distanceMeter: null,
+        message: appErr.userMessage,
+      });
+      showToast(appErr.userMessage, 'error');
     }
   }
 
-  function addProduct(product: Product) {
-    // if (!allowed) { disable sementara
+  function handleAddProduct(product: Product) {
     if (!canOrder) {
-      alert("Silakan cek lokasi terlebih dahulu.");
+      showToast('Silakan verifikasi lokasi GPS terlebih dahulu.', 'error');
+      return;
+    }
+    setCart((prev) => prev.addProduct(product, 1));
+  }
+
+  function handleRemoveProduct(productId: string) {
+    setCart((prev) => prev.removeOne(productId));
+  }
+
+  async function handleSubmitOrder() {
+    if (!canOrder) {
+      showToast('Order hanya dapat dilakukan di dalam radius outlet.', 'error');
       return;
     }
 
-    setCart((currentCart) => {
-      const existingItem = currentCart.find((item) => item.id === product.id);
-
-      if (existingItem) {
-        return currentCart.map((item) =>
-          item.id === product.id ? { ...item, qty: item.qty + 1 } : item,
-        );
-      }
-
-      return [...currentCart, { ...product, qty: 1 }];
-    });
-  }
-
-  function decreaseProduct(id: string) {
-    setCart((currentCart) =>
-      currentCart.flatMap((item) => {
-        if (item.id !== id) return [item];
-        if (item.qty <= 1) return [];
-        return [{ ...item, qty: item.qty - 1 }];
-      }),
-    );
-  }
-
-  async function submitOrder() {
-    if (!allowed)
-      return alert("Order hanya bisa dilakukan di sekitar coffee shop.");
-    if (!customerName.trim() || !areaName.trim())
-      return alert("Nama dan area/lokasi wajib diisi.");
-    if (cart.length === 0) return alert("Pilih produk dulu.");
-
-    setLoading(true);
-
+    setSubmitting(true);
     try {
-      const orderNumber = `CF-${Date.now().toString().slice(-8)}`;
+      const order = await orderRepository.createOrder({
+        customerName,
+        areaName,
+        note,
+        distanceMeter: location.distanceMeter,
+        items: cart.items.map((item) => ({
+          productId: item.product.id,
+          productName: item.product.name,
+          qty: item.qty,
+          price: item.product.price,
+        })),
+      });
 
-      const { data: order, error: orderError } = await supabase
-        .from("orders")
-        .insert({
-          order_number: orderNumber,
-          customer_name: customerName.trim(),
-          area_name: areaName.trim(),
-          note: note.trim() || null,
-          total_amount: total,
-          status: "new",
-          distance_meter: distance,
-          payment_method: "qris",
-          payment_status: "unpaid",
-          payment_provider: "midtrans",
-          payment_reference: orderNumber,
-        })
-        .select()
-        .single();
-
-      if (orderError || !order)
-        throw new Error(orderError?.message || "Gagal simpan order.");
-
-      const rows = cart.map((item) => ({
-        order_id: order.id,
-        product_id: item.id.startsWith("demo-") ? null : item.id,
-        product_name: item.name,
-        qty: item.qty,
-        price: item.price,
-        subtotal: item.qty * item.price,
-      }));
-
-      const { error: itemError } = await supabase
-        .from("order_items")
-        .insert(rows);
-      if (itemError)
-        throw new Error(
-          `Order tersimpan tapi item gagal: ${itemError.message}`,
-        );
-
-      setCart([]);
-      setCustomerName("");
-      setAreaName("");
-      setNote("");
-      window.location.href = `/payment/${order.id}`;
-    } catch (error) {
-      const message =
-        error instanceof Error ? error.message : "Terjadi kesalahan.";
-      alert(message);
+      setCart((prev) => prev.clear());
+      AppRouter.navigate(`/payment/${order.id}`);
+    } catch (err) {
+      showToast(AppError.fromUnknown(err).userMessage, 'error');
     } finally {
-      setLoading(false);
+      setSubmitting(false);
     }
   }
 
   return (
-    <div className="safe">
-      <header className="flex items-center justify-between gap-3 mb-5">
-        <div>
-          <h1 className="text-3xl font-black flex items-center gap-2">
-            <Coffee /> {config.storeName}
-          </h1>
-          <p className="text-coffee-700">
-            QR Ordering khusus area coffee shop.
-          </p>
-        </div>
-        <a href="/barista" className="btn btn-soft">
-          Dashboard Barista
-        </a>
-      </header>
+    <div className="min-h-screen pb-28">
+      <ToastBanner toast={toast} onDismiss={dismissToast} />
 
-      <section className="card p-5 mb-5">
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h2 className="font-black text-xl flex gap-2">
-              <MapPin /> Validasi radius
-            </h2>
-            <p className="text-sm mt-1">
-              Aplikasi hanya bisa dipakai jika customer berada maksimal{" "}
-              {config.accessRadiusMeter} meter dari coffee shop.
-            </p>
-            <p className="mt-3 font-semibold">{locMsg}</p>
-          </div>
-          <button
-            className="btn btn-primary"
-            onClick={checkLocation}
-            disabled={locationStatus === "checking"}
-          >
-            {locationStatus === "checking" ? "Mengecek..." : "Cek Lokasi"}
-          </button>
-        </div>
-      </section>
-
-      <main className="grid lg:grid-cols-3 gap-5">
-        <section className="lg:col-span-2 grid sm:grid-cols-2 gap-4">
-          {products.map((product) => (
-            <div key={product.id} className="card p-4">
-              <div className="h-32 rounded-2xl bg-coffee-100 mb-3 flex items-center justify-center overflow-hidden">
-                {product.image_url ? (
-                  <img
-                    src={product.image_url}
-                    alt={product.name}
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <Coffee size={42} />
-                )}
-              </div>
-              <h3 className="font-black text-lg">{product.name}</h3>
-              <p className="text-sm min-h-10">{product.description}</p>
-              <div className="mt-3 flex items-center justify-between">
-                <b>{rupiah(product.price)}</b>
-                <button
-                  type="button"
-                  onClick={() => addProduct(product)}
-                  className="btn btn-primary"
-                >
-                  <Plus size={18} />
-                </button>
-              </div>
-            </div>
-          ))}
-        </section>
-
-        <aside className="card p-5 h-fit sticky top-4">
-          <h2 className="font-black text-xl flex gap-2">
-            <ShoppingBag /> Pesanan
-          </h2>
-          <div className="mt-4 space-y-3">
-            <input
-              className="input"
-              placeholder="Nama customer"
-              value={customerName}
-              onChange={(event) => setCustomerName(event.target.value)}
-            />
-            <input
-              className="input"
-              placeholder="Area/lokasi, contoh: Meja 3 / Outdoor"
-              value={areaName}
-              onChange={(event) => setAreaName(event.target.value)}
-            />
-            <textarea
-              className="input"
-              placeholder="Catatan opsional"
-              value={note}
-              onChange={(event) => setNote(event.target.value)}
-            />
-          </div>
-          <div className="mt-4 space-y-3">
-            {cart.length === 0 && <p className="text-sm">Belum ada produk.</p>}
-            {cart.map((item) => (
-              <div
-                key={item.id}
-                className="flex justify-between items-center border-b pb-2"
-              >
-                <div>
-                  <b>{item.name}</b>
-                  <p className="text-sm">
-                    {rupiah(item.price)} x {item.qty}
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    className="btn btn-soft p-2"
-                    onClick={() => decreaseProduct(item.id)}
-                  >
-                    <Minus size={14} />
-                  </button>
-                  <span>{item.qty}</span>
-                  <button
-                    type="button"
-                    className="btn btn-soft p-2"
-                    onClick={() => addProduct(item)}
-                  >
-                    <Plus size={14} />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="flex justify-between text-xl font-black mt-5">
-            <span>Total</span>
-            <span>{rupiah(total)}</span>
-          </div>
+      <MobileHeader
+        rightSlot={
           <button
             type="button"
-            disabled={!canOrder}
-            // disabled={!allowed || loading}
-            onClick={submitOrder}
-            className="btn btn-primary w-full mt-4 disabled:opacity-40"
+            onClick={() => AppRouter.navigate('/barista')}
+            className="text-xs font-bold bg-coffee-100 hover:bg-coffee-200 text-coffee-900 px-3 py-2 rounded-xl inline-flex items-center gap-1.5 tap-scale"
           >
-            {loading ? "Mengirim..." : "Kirim Pesanan"}
+            <Store size={15} />
+            Barista
           </button>
-        </aside>
+        }
+      />
+
+      <main className="max-w-3xl mx-auto px-4 pt-4 space-y-4">
+        <LocationBanner location={location} onCheckLocation={handleCheckLocation} />
+
+        {/* Search Bar */}
+        <div className="relative">
+          <Search
+            size={18}
+            className="absolute left-3.5 top-1/2 -translate-y-1/2 text-coffee-400"
+          />
+          <input
+            type="search"
+            placeholder="Cari kopi, latte, atau pastry..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="w-full bg-white border border-coffee-200 rounded-2xl pl-10 pr-4 py-3 text-sm focus:outline-none focus:border-coffee-500 shadow-soft"
+          />
+        </div>
+
+        {/* Menu Grid */}
+        <section>
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-base font-extrabold text-coffee-950">Menu Tersedia</h2>
+            <span className="text-xs font-semibold text-coffee-600">
+              {filteredProducts.length} menu
+            </span>
+          </div>
+
+          {loadingMenu ? (
+            <div className="grid sm:grid-cols-2 gap-3">
+              {[1, 2, 3, 4].map((n) => (
+                <div
+                  key={n}
+                  className="h-28 sm:h-56 rounded-2xl bg-coffee-100/70 animate-pulse"
+                />
+              ))}
+            </div>
+          ) : filteredProducts.length === 0 ? (
+            <div className="bg-white border border-coffee-200 rounded-2xl p-8 text-center">
+              <p className="text-sm font-semibold text-coffee-700">
+                Menu "{searchQuery}" tidak ditemukan.
+              </p>
+            </div>
+          ) : (
+            <div className="grid sm:grid-cols-2 gap-3.5">
+              {filteredProducts.map((product) => (
+                <ProductCard
+                  key={product.id}
+                  product={product}
+                  qtyInCart={cart.getProductQty(product.id)}
+                  disabled={!canOrder}
+                  onAdd={handleAddProduct}
+                  onRemove={handleRemoveProduct}
+                />
+              ))}
+            </div>
+          )}
+        </section>
       </main>
+
+      <CartDrawer
+        cart={cart}
+        customerName={customerName}
+        areaName={areaName}
+        note={note}
+        canSubmit={canOrder}
+        submitting={submitting}
+        onCustomerNameChange={setCustomerName}
+        onAreaNameChange={setAreaName}
+        onNoteChange={setNote}
+        onAddProduct={handleAddProduct}
+        onRemoveProduct={handleRemoveProduct}
+        onClearCart={() => setCart((prev) => prev.clear())}
+        onSubmitOrder={handleSubmitOrder}
+      />
     </div>
   );
 }
